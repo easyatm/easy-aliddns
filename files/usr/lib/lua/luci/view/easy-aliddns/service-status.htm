@@ -1,0 +1,44 @@
+<%
+    local dispatcher = require 'luci.dispatcher'
+    local running = self:cfgvalue(section)
+%>
+<div class="cbi-value-field" id="easy-aliddns-service-control">
+    <span aria-live="polite"><%=running and '运行中' or '未运行'%></span>
+    <button class="cbi-button cbi-button-action" type="button" data-action="<%=running and 'stop' or 'start'%>"><%=running and '停止' or '启动'%></button>
+    <div class="cbi-value-description" role="status"></div>
+</div>
+<script type="text/javascript">
+(function() {
+    var control = document.getElementById('easy-aliddns-service-control');
+    var button = control.querySelector('button');
+    var status = control.querySelector('span');
+    var result = control.querySelector('[role="status"]');
+    button.addEventListener('click', function() {
+        var token = control.closest('form').querySelector('input[name="token"]');
+        if (!token) {
+            result.textContent = '无法验证请求，请刷新页面。';
+            return;
+        }
+        var body = new URLSearchParams();
+        body.set('token', token.value);
+        body.set('action', button.dataset.action);
+        button.disabled = true;
+        result.textContent = '';
+        fetch('<%=dispatcher.build_url('admin', 'services', 'easy-aliddns', 'service_action')%>', {
+            method: 'POST', credentials: 'same-origin', body: body
+        }).then(function(response) {
+            if (!response.ok) { throw new Error('Service request failed'); }
+            return response.json();
+        }).then(function(data) {
+            status.textContent = data.running ? '运行中' : '未运行';
+            button.dataset.action = data.running ? 'stop' : 'start';
+            button.textContent = data.running ? '停止' : '启动';
+            if (!data.success) { result.textContent = '服务操作未完成，请查看运行日志。'; }
+        }).catch(function() {
+            result.textContent = '请求失败，请刷新页面确认服务状态。';
+        }).finally(function() {
+            button.disabled = false;
+        });
+    });
+})();
+</script>

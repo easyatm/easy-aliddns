@@ -1,0 +1,6 @@
+config easy_aliddns 'main'
+    option aliyun_credential_id ''
+    option aliyun_credential_secret ''
+    option domain ''
+    option wan_interface 'wan'
+    option interval '300'

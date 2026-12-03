@@ -1,0 +1,10 @@
+#!/bin/sh
+# shellcheck shell=sh disable=SC1091,SC2154
+
+[ "$ACTION" = 'ifup' ] || exit 0
+. /lib/functions.sh
+config_load 'easy-aliddns'
+config_get wan_interface main wan_interface 'wan'
+[ "$INTERFACE" = "$wan_interface" ] || exit 0
+/etc/init.d/easy-aliddns running || exit 0
+/usr/bin/easy-aliddns update &

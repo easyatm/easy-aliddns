@@ -1,0 +1,121 @@
+<% local dispatcher = require 'luci.dispatcher' %>
+<div class="cbi-value-field">
+    <textarea readonly="readonly" wrap="off" style="display:block; box-sizing:border-box; width:100%; min-height:0; height:50vh; resize:none; white-space:pre; overflow:auto" id="easy-aliddns-logs">正在读取运行日志…</textarea>
+    <div class="cbi-value-description">显示本程序的内存运行日志，每条记录包含精确时间；重启路由器后日志会清空。</div>
+    <button class="cbi-button cbi-button-action" type="button" id="easy-aliddns-refresh-logs">刷新</button>
+    <button class="cbi-button cbi-button-remove" type="button" id="easy-aliddns-clear-logs">清空日志</button>
+    <div class="cbi-value-description" id="easy-aliddns-log-result"></div>
+</div>
+<script type="text/javascript">
+(function() {
+    var output = document.getElementById('easy-aliddns-logs');
+    var refreshButton = document.getElementById('easy-aliddns-refresh-logs');
+    var clearButton = document.getElementById('easy-aliddns-clear-logs');
+    var result = document.getElementById('easy-aliddns-log-result');
+    var getEndpoint = '<%=dispatcher.build_url('admin', 'services', 'easy-aliddns', 'get_logs')%>';
+    var clearEndpoint = '<%=dispatcher.build_url('admin', 'services', 'easy-aliddns', 'clear_logs')%>';
+    var reading = false;
+
+    function showLogs(text) {
+        if (output.value === text) {
+            return;
+        }
+        var focused = document.activeElement === output;
+        var top = output.scrollTop;
+        var left = output.scrollLeft;
+        var start = output.selectionStart;
+        var end = output.selectionEnd;
+        var direction = output.selectionDirection;
+        output.value = text;
+        if (focused) {
+            output.setSelectionRange(start, end, direction);
+        }
+        output.scrollLeft = left;
+        output.scrollTop = focused ? top : output.scrollHeight;
+    }
+
+    function loadLogs() {
+        if (reading || clearButton.disabled) {
+            return;
+        }
+        reading = true;
+        refreshButton.disabled = true;
+        clearButton.disabled = true;
+        fetch(getEndpoint, { credentials: 'same-origin', cache: 'no-store' })
+            .then(function(response) {
+                if (!response.ok) { throw new Error('读取运行日志失败。'); }
+                return response.json();
+            })
+            .then(function(data) {
+                showLogs(data.logs || '暂无运行日志。');
+                if (result.textContent === '读取运行日志失败。') { result.textContent = ''; }
+            })
+            .catch(function() { result.textContent = '读取运行日志失败。'; })
+            .finally(function() {
+                reading = false;
+                refreshButton.disabled = false;
+                clearButton.disabled = false;
+            });
+    }
+
+    refreshButton.addEventListener('click', loadLogs);
+    clearButton.addEventListener('click', function() {
+        if (!window.confirm('确定清空所有运行日志吗？')) {
+            return;
+        }
+        clearButton.disabled = true;
+        refreshButton.disabled = true;
+        result.textContent = '正在清空运行日志…';
+        fetch(clearEndpoint, { credentials: 'same-origin' })
+            .then(function(response) { return response.json(); })
+            .then(function(data) {
+                result.textContent = data.result || '操作完成。';
+                if (data.success) {
+                    showLogs('暂无运行日志。');
+                }
+            })
+            .catch(function() { result.textContent = '清空运行日志失败。'; })
+            .finally(function() {
+                clearButton.disabled = false;
+                refreshButton.disabled = false;
+            });
+    });
+
+    function fitLogWindow() {
+        if (!output.getClientRects().length) { return; }
+        var bounds = output.getBoundingClientRect();
+        var form = output.closest('form');
+        var actions = form && form.querySelector('.cbi-page-actions');
+        var controlsBottom = output.parentElement.getBoundingClientRect().bottom;
+        if (actions && actions.getClientRects().length) {
+            var actionBounds = actions.getBoundingClientRect();
+            var position = window.getComputedStyle(actions).position;
+            controlsBottom = position === 'fixed' || position === 'sticky'
+                ? controlsBottom + actionBounds.height
+                : Math.max(controlsBottom, actionBounds.bottom);
+        }
+        var viewport = window.visualViewport;
+        var viewportBottom = viewport ? viewport.offsetTop + viewport.height : window.innerHeight;
+        var height = Math.max(96, Math.floor(viewportBottom - Math.max(0, bounds.top) - (controlsBottom - bounds.bottom) - 16));
+        var nextHeight = height + 'px';
+        if (output.style.height !== nextHeight) { output.style.height = nextHeight; }
+    }
+
+    var wasVisible = false;
+    function refreshVisibleLogs() {
+        var visible = !document.hidden && output.getClientRects().length > 0;
+        if (visible) { loadLogs(); }
+        wasVisible = visible;
+    }
+    var layoutObserver = new ResizeObserver(function() {
+        fitLogWindow();
+        if (!wasVisible || !output.getClientRects().length) { refreshVisibleLogs(); }
+    });
+    layoutObserver.observe(output);
+    layoutObserver.observe(result);
+    window.addEventListener('resize', fitLogWindow);
+    if (window.visualViewport) { window.visualViewport.addEventListener('resize', fitLogWindow); }
+    document.addEventListener('visibilitychange', refreshVisibleLogs);
+    window.setInterval(refreshVisibleLogs, 3000);
+})();
+</script>

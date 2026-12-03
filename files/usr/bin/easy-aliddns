@@ -1,0 +1,251 @@
+#!/bin/ash
+# shellcheck shell=sh disable=SC3043
+
+readonly APP_NAME='easy-aliddns'
+readonly CONFIG_NAME='easy-aliddns'
+readonly API_ENDPOINT='https://alidns.aliyuncs.com/'
+readonly LOCK_DIR='/var/lock/easy-aliddns.lock'
+readonly HTTP_TIMEOUT='10'
+readonly HTTP_RETRY_COUNT='3'
+readonly HTTP_RETRY_DELAY='5'
+readonly APP_LOG_FILE='/tmp/easy-aliddns.log'
+readonly APP_LOG_MAX_SIZE='65536'
+readonly HTTP_ERROR_FILE="/tmp/easy-aliddns-http-error-$$.log"
+readonly HTTP_RESPONSE_FILE="/tmp/easy-aliddns-http-response-$$.log"
+
+log() {
+    local message
+    message="$(date '+%Y-%m-%d %H:%M:%S') $(printf '%s' "$*" | tr '\r\n' '  ')"
+    if [ -f "$APP_LOG_FILE" ] && [ "$(wc -c < "$APP_LOG_FILE" 2>/dev/null)" -ge "$APP_LOG_MAX_SIZE" ]; then
+        tail -n 200 "$APP_LOG_FILE" > "${APP_LOG_FILE}.new" 2>/dev/null && mv "${APP_LOG_FILE}.new" "$APP_LOG_FILE"
+    fi
+    printf '%s\n' "$message" >> "$APP_LOG_FILE"
+    logger -t "$APP_NAME" "$message"
+}
+
+is_ipv4() {
+    local ip="$1" octet old_ifs
+    old_ifs="$IFS"
+    IFS='.'
+    set -- $ip
+    IFS="$old_ifs"
+    [ "$#" -eq 4 ] || return 1
+    for octet in "$@"; do
+        case "$octet" in
+            ''|*[!0-9]*) return 1 ;;
+        esac
+        [ "${#octet}" -le 3 ] && [ "$octet" -le 255 ] || return 1
+    done
+    return 0
+}
+
+read_http_error() {
+    [ -f "$HTTP_ERROR_FILE" ] || return 0
+    tr '\r\n' '  ' < "$HTTP_ERROR_FILE" | sed 's/[[:space:]][[:space:]]*/ /g; s/^ //; s/ $//' | cut -c1-1000
+}
+
+api_error_description() {
+    local response="$1" code message request_id
+    code="$(printf '%s' "$response" | jsonfilter -e '@.Code' 2>/dev/null)"
+    message="$(printf '%s' "$response" | jsonfilter -e '@.Message' 2>/dev/null)"
+    request_id="$(printf '%s' "$response" | jsonfilter -e '@.RequestId' 2>/dev/null)"
+    [ -n "$code$message" ] || return 1
+    printf 'Code=%s；Message=%s；RequestId=%s' "${code:-未知}" "${message:-未知}" "${request_id:-未知}"
+}
+
+response_summary() {
+    printf '%s' "$1" | tr '\r\n' '  ' | sed 's/[[:space:]][[:space:]]*/ /g; s/^ //; s/ $//' | cut -c1-1000
+}
+
+fetch_url() {
+    local url="$1" client status attempt
+    if command -v uclient-fetch >/dev/null 2>&1; then
+        client='uclient-fetch'
+    elif command -v wget >/dev/null 2>&1; then
+        client='wget'
+    else
+        printf '%s\n' '未找到 uclient-fetch 或 wget' > "$HTTP_ERROR_FILE"
+        log "HTTP 请求无法执行：完整请求地址=$url；原因=未找到 uclient-fetch 或 wget"
+        return 127
+    fi
+    attempt=1
+    while [ "$attempt" -le "$HTTP_RETRY_COUNT" ]; do
+        : > "$HTTP_ERROR_FILE"
+        : > "$HTTP_RESPONSE_FILE"
+        log "开始 HTTP 请求：客户端=$client；第 ${attempt}/${HTTP_RETRY_COUNT} 次；超时=${HTTP_TIMEOUT}s；完整请求地址=$url"
+        if [ "$client" = 'uclient-fetch' ]; then
+            uclient-fetch -q -T "$HTTP_TIMEOUT" -O "$HTTP_RESPONSE_FILE" "$url" 2> "$HTTP_ERROR_FILE"
+        else
+            wget -q -T "$HTTP_TIMEOUT" -O "$HTTP_RESPONSE_FILE" "$url" 2> "$HTTP_ERROR_FILE"
+        fi
+        status=$?
+        if [ "$status" -eq 0 ]; then
+            log "HTTP 请求完成：客户端=$client；第 ${attempt}/${HTTP_RETRY_COUNT} 次；退出码=0；完整请求地址=$url"
+            cat "$HTTP_RESPONSE_FILE" 2>/dev/null
+            return 0
+        fi
+        log "HTTP 请求失败：客户端=$client；第 ${attempt}/${HTTP_RETRY_COUNT} 次；退出码=$status；完整请求地址=$url；错误=$(read_http_error)；响应正文=$(response_summary "$(cat "$HTTP_RESPONSE_FILE" 2>/dev/null)")"
+        if [ "$attempt" -lt "$HTTP_RETRY_COUNT" ]; then
+            log "HTTP 请求将在 ${HTTP_RETRY_DELAY} 秒后重试：客户端=$client；下一次=$((attempt + 1))/${HTTP_RETRY_COUNT}；完整请求地址=$url"
+            sleep "$HTTP_RETRY_DELAY"
+        fi
+        attempt=$((attempt + 1))
+    done
+    cat "$HTTP_RESPONSE_FILE" 2>/dev/null
+    return "$status"
+}
+
+get_interface_ip() {
+    local interface="$1" status ip
+    status="$(ubus call "network.interface.$interface" status 2>/dev/null)" || return 1
+    ip="$(printf '%s' "$status" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)"
+    is_ipv4 "$ip" || {
+        log "接口未取得有效 IPv4：接口=$interface"
+        return 1
+    }
+    printf '%s\n' "$ip"
+}
+
+percent_encode() {
+    LC_ALL=C awk '
+        function hex(c) { return sprintf("%%%02X", ord[c]) }
+        BEGIN {
+            chars="0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_.~"
+            for (i = 0; i < 256; i++) ord[sprintf("%c", i)] = i
+        }
+        {
+            result=""
+            for (i = 1; i <= length($0); i++) {
+                c = substr($0, i, 1)
+                result = result (index(chars, c) ? c : hex(c))
+            }
+            printf "%s", result
+        }'
+}
+
+api_request() {
+    local action="$1" extra="$2" timestamp nonce parameters canonical string_to_sign signature query request_url
+    timestamp="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+    nonce="$(date '+%s')-$$-$(hexdump -n 4 -e '4/1 "%02x"' /dev/urandom 2>/dev/null)"
+    parameters="AccessKeyId=$ACCESS_KEY_ID
+Action=$action
+Format=JSON
+SignatureMethod=HMAC-SHA1
+SignatureNonce=$nonce
+SignatureVersion=1.0
+Timestamp=$timestamp
+Version=2015-01-09
+$extra"
+    canonical="$(printf '%s\n' "$parameters" | LC_ALL=C sort | while IFS='=' read -r key value; do
+        printf '%s=%s\n' "$(printf '%s' "$key" | percent_encode)" "$(printf '%s' "$value" | percent_encode)"
+    done | tr '\n' '&' | sed 's/&$//')"
+    [ -n "$canonical" ] || {
+        log "阿里云 API 参数规范化失败：操作=$action；原始参数=$parameters"
+        return 1
+    }
+    string_to_sign="GET&%2F&$(printf '%s' "$canonical" | percent_encode)"
+    signature="$(printf '%s' "$string_to_sign" | openssl dgst -sha1 -hmac "$ACCESS_KEY_SECRET&" -binary | openssl base64 -A)" || {
+        log "阿里云 API 签名生成失败：操作=$action；参数=$parameters；规范化参数=$canonical；待签名字符串=$string_to_sign"
+        return 1
+    }
+    query="$canonical&Signature=$(printf '%s' "$signature" | percent_encode)"
+    request_url="$API_ENDPOINT?$query"
+    log "准备阿里云 API 请求：操作=$action；时间戳=$timestamp；随机数=$nonce；原始参数=$parameters；规范化参数=$canonical；待签名字符串=$string_to_sign；签名=$signature；完整请求地址=$request_url"
+    fetch_url "$request_url"
+}
+
+load_config() {
+    config_load "$CONFIG_NAME"
+    config_get ACCESS_KEY_ID main aliyun_credential_id
+    config_get ACCESS_KEY_SECRET main aliyun_credential_secret
+    [ -n "$ACCESS_KEY_ID" ] || config_get ACCESS_KEY_ID main access_key_id
+    [ -n "$ACCESS_KEY_SECRET" ] || config_get ACCESS_KEY_SECRET main access_key_secret
+    config_get DOMAIN main domain
+    config_get WAN_INTERFACE main wan_interface 'wan'
+    log "已加载配置：域名=${DOMAIN:-未设置}；WAN 接口=$WAN_INTERFACE；AccessKeyId=${ACCESS_KEY_ID:+已设置}；AccessKeySecret=${ACCESS_KEY_SECRET:+已设置}"
+}
+
+update_record() {
+    local current_ip root_domain record_name response record_id record_value error_description api_status record_filter
+    [ -n "$ACCESS_KEY_ID" ] && [ -n "$ACCESS_KEY_SECRET" ] && [ -n "$DOMAIN" ] || {
+        log '配置不完整：请填写 AccessKey、Secret 和完整域名'
+        return 1
+    }
+    case "$DOMAIN" in
+        *.*) record_name="${DOMAIN%%.*}"; root_domain="${DOMAIN#*.}" ;;
+        *) log "域名格式无效：$DOMAIN"; return 1 ;;
+    esac
+    log "开始更新检查：域名=$DOMAIN；根域名=$root_domain；主机记录=$record_name；WAN 接口=$WAN_INTERFACE"
+    current_ip="$(get_interface_ip "$WAN_INTERFACE")" || {
+        log "未能从 WAN 接口获取有效 IPv4 地址：接口=$WAN_INTERFACE"
+        return 1
+    }
+    api_status=0
+    response="$(api_request 'DescribeDomainRecords' "DomainName=$root_domain
+RR=$record_name
+Type=A")" || api_status=$?
+    if [ "$api_status" -ne 0 ]; then
+        error_description="$(api_error_description "$response")" || error_description="响应正文=$(response_summary "$response")"
+        log "查询阿里云 DNS 记录失败：操作=DescribeDomainRecords；根域名=$root_domain；主机记录=$record_name；记录类型=A；退出码=$api_status；客户端错误=$(read_http_error)；$error_description"
+        return 1
+    fi
+    record_filter="@.DomainRecords.Record[@.RR=\"$record_name\" && @.Type=\"A\" && @.Line=\"default\"]"
+    record_id="$(printf '%s' "$response" | jsonfilter -e "$record_filter.RecordId" 2>/dev/null)"
+    record_value="$(printf '%s' "$response" | jsonfilter -e "$record_filter.Value" 2>/dev/null)"
+    [ -n "$record_id" ] || {
+        error_description="$(api_error_description "$response")" || error_description='接口响应中未包含记录或可识别的错误信息'
+        log "查询结果无匹配的默认线路 A 记录：域名=$DOMAIN；主机记录=$record_name；$error_description"
+        return 1
+    }
+    log "已查询到 A 记录：域名=$DOMAIN；RecordId=$record_id；当前记录值=$record_value；当前公网 IP=$current_ip"
+    if [ "$record_value" = "$current_ip" ]; then
+        log "IP 未变化：$DOMAIN = $current_ip"
+        return 0
+    fi
+    api_status=0
+    response="$(api_request 'UpdateDomainRecord' "RecordId=$record_id
+RR=$record_name
+Type=A
+Value=$current_ip")" || api_status=$?
+    if [ "$api_status" -ne 0 ]; then
+        error_description="$(api_error_description "$response")" || error_description="响应正文=$(response_summary "$response")"
+        log "更新 DNS 记录失败：操作=UpdateDomainRecord；域名=$DOMAIN；RecordId=$record_id；目标 IP=$current_ip；退出码=$api_status；客户端错误=$(read_http_error)；$error_description"
+        return 1
+    fi
+    error_description="$(api_error_description "$response")"
+    if [ -n "$error_description" ]; then
+        log "更新 DNS 记录失败：域名=$DOMAIN；RecordId=$record_id；目标 IP=$current_ip；$error_description"
+        return 1
+    fi
+    log "DNS 记录已更新：$DOMAIN $record_value -> $current_ip"
+}
+
+with_lock() {
+    mkdir "$LOCK_DIR" 2>/dev/null || {
+        log '已有更新任务正在运行，跳过本次执行'
+        return 0
+    }
+    trap 'rmdir "$LOCK_DIR" 2>/dev/null' EXIT HUP INT TERM
+    "$@"
+    local result=$?
+    rmdir "$LOCK_DIR" 2>/dev/null
+    trap - EXIT HUP INT TERM
+    return "$result"
+}
+
+main() {
+    case "$1" in
+        update)
+            . /lib/functions.sh
+            log "$(printf '%80s' '')"
+            load_config
+            with_lock update_record
+            ;;
+        *)
+            echo "用法：$0 update" >&2
+            exit 2
+            ;;
+    esac
+}
+
+[ "${EASY_ALIDDNS_LIB:-0}" = '1' ] || main "$@"
