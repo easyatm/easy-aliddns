@@ -2,11 +2,13 @@
     local dispatcher = require 'luci.dispatcher'
     local running = self:cfgvalue(section)
 %>
-<div class="cbi-value-field" id="easy-aliddns-service-control">
+<%+cbi/valueheader%>
+<div id="easy-aliddns-service-control">
     <span aria-live="polite"><%=running and '运行中' or '未运行'%></span>
     <button class="cbi-button cbi-button-action" type="button" data-action="<%=running and 'stop' or 'start'%>"><%=running and '停止' or '启动'%></button>
     <div class="cbi-value-description" role="status"></div>
 </div>
+<%+cbi/valuefooter%>
 <script type="text/javascript">
 (function() {
     var control = document.getElementById('easy-aliddns-service-control');

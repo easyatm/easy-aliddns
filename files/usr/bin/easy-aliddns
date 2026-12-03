@@ -4,14 +4,17 @@
 readonly APP_NAME='easy-aliddns'
 readonly CONFIG_NAME='easy-aliddns'
 readonly API_ENDPOINT='https://alidns.aliyuncs.com/'
-readonly LOCK_DIR='/var/lock/easy-aliddns.lock'
+readonly LOCK_DIR="${EASY_ALIDDNS_LOCK_DIR:-/var/lock/easy-aliddns.lock}"
+readonly LOCK_PID_FILE="$LOCK_DIR/pid"
+readonly IP_RETRY_DELAY='5'
 readonly HTTP_TIMEOUT='10'
-readonly HTTP_RETRY_COUNT='3'
+readonly ALIYUN_RETRY_COUNT='10'
 readonly HTTP_RETRY_DELAY='5'
-readonly APP_LOG_FILE='/tmp/easy-aliddns.log'
+readonly APP_LOG_FILE="${EASY_ALIDDNS_LOG_FILE:-/tmp/easy-aliddns.log}"
 readonly APP_LOG_MAX_SIZE='65536'
 readonly HTTP_ERROR_FILE="/tmp/easy-aliddns-http-error-$$.log"
 readonly HTTP_RESPONSE_FILE="/tmp/easy-aliddns-http-response-$$.log"
+LOCK_HELD='0'
 
 log() {
     local message
@@ -25,17 +28,66 @@ log() {
 
 is_ipv4() {
     local ip="$1" octet old_ifs
+    case "$ip" in
+        ''|*[!0-9.]*) return 1 ;;
+    esac
     old_ifs="$IFS"
     IFS='.'
+    # shellcheck disable=SC2086
     set -- $ip
     IFS="$old_ifs"
     [ "$#" -eq 4 ] || return 1
     for octet in "$@"; do
         case "$octet" in
-            ''|*[!0-9]*) return 1 ;;
+            ''|*[!0-9]*|0?*) return 1 ;;
         esac
         [ "${#octet}" -le 3 ] && [ "$octet" -le 255 ] || return 1
     done
+    return 0
+}
+
+# 校验是否为有效的公网 IPv4 地址，排除内网及保留网段
+is_public_ipv4() {
+    local ip="$1" old_ifs o1 o2 o3
+    is_ipv4 "$ip" || return 1
+    old_ifs="$IFS"
+    IFS='.'
+    # shellcheck disable=SC2086
+    set -- $ip
+    IFS="$old_ifs"
+    o1="$1"
+    o2="$2"
+    o3="$3"
+    [ "$o1" -ne 0 ] || return 1
+    [ "$o1" -ne 10 ] || return 1
+    [ "$o1" -ne 127 ] || return 1
+    [ "$o1" -lt 224 ] || return 1
+    if [ "$o1" -eq 100 ] && [ "$o2" -ge 64 ] && [ "$o2" -le 127 ]; then
+        return 1
+    fi
+    if [ "$o1" -eq 169 ] && [ "$o2" -eq 254 ]; then
+        return 1
+    fi
+    if [ "$o1" -eq 172 ] && [ "$o2" -ge 16 ] && [ "$o2" -le 31 ]; then
+        return 1
+    fi
+    if [ "$o1" -eq 192 ]; then
+        [ "$o2" -ne 168 ] || return 1
+        if [ "$o2" -eq 0 ] && { [ "$o3" -eq 0 ] || [ "$o3" -eq 2 ]; }; then
+            return 1
+        fi
+    fi
+    if [ "$o1" -eq 198 ]; then
+        if [ "$o2" -eq 18 ] || [ "$o2" -eq 19 ]; then
+            return 1
+        fi
+        if [ "$o2" -eq 51 ] && [ "$o3" -eq 100 ]; then
+            return 1
+        fi
+    fi
+    if [ "$o1" -eq 203 ] && [ "$o2" -eq 0 ] && [ "$o3" -eq 113 ]; then
+        return 1
+    fi
     return 0
 }
 
@@ -69,24 +121,24 @@ fetch_url() {
         return 127
     fi
     attempt=1
-    while [ "$attempt" -le "$HTTP_RETRY_COUNT" ]; do
+    while [ "$attempt" -le "$ALIYUN_RETRY_COUNT" ]; do
         : > "$HTTP_ERROR_FILE"
         : > "$HTTP_RESPONSE_FILE"
-        log "开始 HTTP 请求：客户端=$client；第 ${attempt}/${HTTP_RETRY_COUNT} 次；超时=${HTTP_TIMEOUT}s；完整请求地址=$url"
+        log "开始 HTTP 请求：客户端=$client；第 ${attempt}/${ALIYUN_RETRY_COUNT} 次；超时=${HTTP_TIMEOUT}s；完整请求地址=$url"
+        status=0
         if [ "$client" = 'uclient-fetch' ]; then
-            uclient-fetch -q -T "$HTTP_TIMEOUT" -O "$HTTP_RESPONSE_FILE" "$url" 2> "$HTTP_ERROR_FILE"
+            uclient-fetch -q -T "$HTTP_TIMEOUT" -O "$HTTP_RESPONSE_FILE" "$url" 2> "$HTTP_ERROR_FILE" || status=$?
         else
-            wget -q -T "$HTTP_TIMEOUT" -O "$HTTP_RESPONSE_FILE" "$url" 2> "$HTTP_ERROR_FILE"
+            wget -q -T "$HTTP_TIMEOUT" -O "$HTTP_RESPONSE_FILE" "$url" 2> "$HTTP_ERROR_FILE" || status=$?
         fi
-        status=$?
         if [ "$status" -eq 0 ]; then
-            log "HTTP 请求完成：客户端=$client；第 ${attempt}/${HTTP_RETRY_COUNT} 次；退出码=0；完整请求地址=$url"
+            log "HTTP 请求完成：客户端=$client；第 ${attempt}/${ALIYUN_RETRY_COUNT} 次；退出码=0；完整请求地址=$url"
             cat "$HTTP_RESPONSE_FILE" 2>/dev/null
             return 0
         fi
-        log "HTTP 请求失败：客户端=$client；第 ${attempt}/${HTTP_RETRY_COUNT} 次；退出码=$status；完整请求地址=$url；错误=$(read_http_error)；响应正文=$(response_summary "$(cat "$HTTP_RESPONSE_FILE" 2>/dev/null)")"
-        if [ "$attempt" -lt "$HTTP_RETRY_COUNT" ]; then
-            log "HTTP 请求将在 ${HTTP_RETRY_DELAY} 秒后重试：客户端=$client；下一次=$((attempt + 1))/${HTTP_RETRY_COUNT}；完整请求地址=$url"
+        log "HTTP 请求失败：客户端=$client；第 ${attempt}/${ALIYUN_RETRY_COUNT} 次；退出码=$status；完整请求地址=$url；错误=$(read_http_error)；响应正文=$(response_summary "$(cat "$HTTP_RESPONSE_FILE" 2>/dev/null)")"
+        if [ "$attempt" -lt "$ALIYUN_RETRY_COUNT" ]; then
+            log "HTTP 请求将在 ${HTTP_RETRY_DELAY} 秒后重试：客户端=$client；下一次=$((attempt + 1))/${ALIYUN_RETRY_COUNT}；完整请求地址=$url"
             sleep "$HTTP_RETRY_DELAY"
         fi
         attempt=$((attempt + 1))
@@ -103,7 +155,24 @@ get_interface_ip() {
         log "接口未取得有效 IPv4：接口=$interface"
         return 1
     }
+    is_public_ipv4 "$ip" || {
+        log "接口取得的 IPv4 为内网或保留地址，已忽略：接口=$interface；IP=$ip"
+        return 1
+    }
     printf '%s\n' "$ip"
+}
+
+wait_for_wan_ip() {
+    local current_ip attempt=1
+    while true; do
+        if current_ip="$(get_interface_ip "$WAN_INTERFACE")" && is_public_ipv4 "$current_ip"; then
+            printf '%s\n' "$current_ip"
+            return 0
+        fi
+        log "第 ${attempt} 次未能从 WAN 接口获取有效公网 IPv4 地址：接口=$WAN_INTERFACE；将在 ${IP_RETRY_DELAY} 秒后重试"
+        sleep "$IP_RETRY_DELAY"
+        attempt=$((attempt + 1))
+    done
 }
 
 percent_encode() {
@@ -176,10 +245,8 @@ update_record() {
         *) log "域名格式无效：$DOMAIN"; return 1 ;;
     esac
     log "开始更新检查：域名=$DOMAIN；根域名=$root_domain；主机记录=$record_name；WAN 接口=$WAN_INTERFACE"
-    current_ip="$(get_interface_ip "$WAN_INTERFACE")" || {
-        log "未能从 WAN 接口获取有效 IPv4 地址：接口=$WAN_INTERFACE"
-        return 1
-    }
+    current_ip="$(wait_for_wan_ip)" || return 1
+    log "已获取 WAN 接口 IPv4：接口=$WAN_INTERFACE；IP=$current_ip"
     api_status=0
     response="$(api_request 'DescribeDomainRecords' "DomainName=$root_domain
 RR=$record_name
@@ -220,16 +287,113 @@ Value=$current_ip")" || api_status=$?
     log "DNS 记录已更新：$DOMAIN $record_value -> $current_ip"
 }
 
+# 校验记录的锁持有进程是否仍存活且属于当前脚本
+is_lock_owner_alive() {
+    local lock_pid="$1"
+    case "$lock_pid" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    kill -0 "$lock_pid" 2>/dev/null || return 1
+    if [ -r "/proc/$lock_pid/cmdline" ]; then
+        tr '\0' ' ' < "/proc/$lock_pid/cmdline" 2>/dev/null | grep -q "$APP_NAME" || return 1
+    fi
+    return 0
+}
+
+# 获取原子运行锁，并在发现已中止进程的残留锁时自动恢复
+acquire_lock() {
+    local lock_parent attempt=0 lock_pid stale_dir
+    lock_parent="$(dirname "$LOCK_DIR")"
+    mkdir -p "$lock_parent" 2>/dev/null || true
+    while [ "$attempt" -lt 3 ]; do
+        if mkdir "$LOCK_DIR" 2>/dev/null; then
+            if ! printf '%s\n' "$$" > "$LOCK_PID_FILE" 2>/dev/null; then
+                rmdir "$LOCK_DIR" 2>/dev/null || true
+                log '写入重入锁标识失败，终止本次执行'
+                return 1
+            fi
+            LOCK_HELD='1'
+            return 0
+        fi
+
+        # 并发进程刚创建目录时短暂等待 PID 文件落盘
+        if [ ! -f "$LOCK_PID_FILE" ]; then
+            sleep 1
+        fi
+
+        lock_pid=''
+        if [ -f "$LOCK_PID_FILE" ]; then
+            read -r lock_pid < "$LOCK_PID_FILE" 2>/dev/null || true
+        fi
+        if is_lock_owner_alive "$lock_pid"; then
+            log "已有更新任务正在运行（PID=$lock_pid），跳过本次执行"
+            return 2
+        fi
+
+        # 通过原子重命名抢占清理权限，防止多进程竞争误删新锁
+        stale_dir="${LOCK_DIR}.stale.$$.${attempt}"
+        if mv "$LOCK_DIR" "$stale_dir" 2>/dev/null; then
+            rm -rf "$stale_dir" 2>/dev/null || true
+            log "检测到异常中止残留的重入锁（原 PID=${lock_pid:-未知} 已退出），已自动清理"
+        else
+            sleep 1
+        fi
+        attempt=$((attempt + 1))
+    done
+    log '无法获取运行锁，跳过本次执行'
+    return 2
+}
+
+cleanup_runtime_files() {
+    rm -f "$HTTP_ERROR_FILE" "$HTTP_RESPONSE_FILE" 2>/dev/null || true
+}
+
+release_lock() {
+    local lock_pid=''
+    [ "$LOCK_HELD" = '1' ] || return 0
+    if [ -f "$LOCK_PID_FILE" ]; then
+        read -r lock_pid < "$LOCK_PID_FILE" 2>/dev/null || true
+    fi
+    if [ -z "$lock_pid" ] || [ "$lock_pid" = "$$" ]; then
+        rm -rf "$LOCK_DIR" 2>/dev/null || true
+    fi
+    LOCK_HELD='0'
+}
+
+cleanup_on_exit() {
+    cleanup_runtime_files
+    release_lock
+}
+
+handle_signal() {
+    local signal_name="$1"
+    log "收到中断信号（$signal_name），正在清理运行状态并退出"
+    cleanup_on_exit
+    trap - EXIT HUP INT TERM QUIT
+    exit 1
+}
+
 with_lock() {
-    mkdir "$LOCK_DIR" 2>/dev/null || {
-        log '已有更新任务正在运行，跳过本次执行'
+    local lock_status=0 result=0
+    acquire_lock || lock_status=$?
+    if [ "$lock_status" -eq 2 ]; then
+        cleanup_runtime_files
         return 0
-    }
-    trap 'rmdir "$LOCK_DIR" 2>/dev/null' EXIT HUP INT TERM
-    "$@"
-    local result=$?
-    rmdir "$LOCK_DIR" 2>/dev/null
-    trap - EXIT HUP INT TERM
+    elif [ "$lock_status" -ne 0 ]; then
+        cleanup_runtime_files
+        return "$lock_status"
+    fi
+
+    trap 'cleanup_on_exit' EXIT
+    trap 'handle_signal HUP' HUP
+    trap 'handle_signal INT' INT
+    trap 'handle_signal TERM' TERM
+    trap 'handle_signal QUIT' QUIT
+
+    "$@" || result=$?
+
+    cleanup_on_exit
+    trap - EXIT HUP INT TERM QUIT
     return "$result"
 }
 

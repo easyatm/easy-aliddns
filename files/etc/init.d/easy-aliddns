@@ -14,8 +14,8 @@ start_service() {
     [ "$interval" -ge 5 ] 2>/dev/null || interval=5
 
     procd_open_instance
-    # 捕获退出信号以便立即终止后台 sleep 子进程，避免重启时残留旧定时器
-    procd_set_param command /bin/sh -c "trap 'kill \"\$sleep_pid\" 2>/dev/null; exit 0' TERM INT; while true; do /usr/bin/easy-aliddns update; sleep $interval & sleep_pid=\$!; wait \$sleep_pid; sleep_pid=''; done"
+    # 捕获退出信号以便立即终止运行中的更新或定时器子进程，避免停止或重启时残留或超时
+    procd_set_param command /bin/sh -c "child_pid=''; trap 'kill \"\$child_pid\" 2>/dev/null; exit 0' TERM INT; while true; do /usr/bin/easy-aliddns update & child_pid=\$!; wait \$child_pid; sleep $interval & child_pid=\$!; wait \$child_pid; child_pid=''; done"
     procd_set_param file /etc/config/easy-aliddns
     procd_set_param respawn 3600 5 5
     procd_set_param stdout 1

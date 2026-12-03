@@ -60,12 +60,13 @@ function runUpdate()
     local http = require 'luci.http'
     local jsonc = require 'luci.jsonc'
     local sys = require 'luci.sys'
-    local status = sys.call('/usr/bin/easy-aliddns update >/dev/null 2>&1')
+    -- 后台触发更新，避免无 WAN IP 等待或多次重试阻塞 LuCI 请求超时
+    local status = sys.call('/usr/bin/easy-aliddns update >/dev/null 2>&1 &')
 
     http.prepare_content('application/json')
     http.write(jsonc.stringify({
         success = status == 0,
-        result = status == 0 and '更新任务已执行，请在运行日志中查看结果。' or '更新任务执行失败，请查看运行日志。'
+        result = status == 0 and '已触发更新任务，请在运行日志中查看结果。' or '触发更新任务失败，请查看运行日志。'
     }))
 end
 

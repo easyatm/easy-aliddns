@@ -1,8 +1,8 @@
 <% local dispatcher = require 'luci.dispatcher' %>
-<div class="cbi-value-field">
-    <button class="cbi-button cbi-button-apply" type="button" id="easy-aliddns-update-button">立即更新</button>
-    <div class="cbi-value-description" id="easy-aliddns-update-result"></div>
-</div>
+<%+cbi/valueheader%>
+<button class="cbi-button cbi-button-apply" type="button" id="easy-aliddns-update-button">立即更新</button>
+<div class="cbi-value-description" id="easy-aliddns-update-result"></div>
+<%+cbi/valuefooter%>
 <script type="text/javascript">
 document.getElementById('easy-aliddns-update-button').addEventListener('click', function() {
     var button = this;
